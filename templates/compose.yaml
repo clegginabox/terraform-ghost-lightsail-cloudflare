@@ -1,0 +1,177 @@
+services:
+  ghost:
+    image: ghcr.io/clegginabox/clegginabox.co.uk:latest
+    restart: always
+    user: "1000:1000"
+    expose:
+      - "2368"
+    environment:
+      url: https://${GHOST_DOMAIN}
+
+      # Database Config
+      database__client: mysql
+      database__connection__host: mysql
+      database__connection__user: ghost
+      database__connection__password: ${MYSQL_PASSWORD}
+      database__connection__database: ghost
+
+      # Mail Config
+      mail__transport: SMTP
+      mail__from: "noreply@${GHOST_DOMAIN}"
+      mail__options__host: email-smtp.${AWS_REGION}.amazonaws.com
+      mail__options__port: "587"
+      mail__options__secure: "false"
+      mail__options__auth__user: ${MAIL_USER}
+      mail__options__auth__pass: ${MAIL_PASS}
+
+      # Object storage config
+      storage__active: s3
+      storage__s3__region: auto
+      storage__s3__bucket: ${R2_BUCKET}
+      storage__s3__endpoint: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      storage__s3__accessKeyId: ${R2_ACCESS_KEY}
+      storage__s3__secretAccessKey: ${R2_SECRET_KEY}
+      storage__s3__assetHost: ${R2_PUBLIC_DOMAIN}
+      storage__s3__forcePathStyle: true
+    volumes:
+      - /mnt/data/ghost:/var/lib/ghost/content
+    depends_on:
+      mysql:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - frontend
+      - ghost-db
+
+  tunnel:
+    image: cloudflare/cloudflared:2025.11.1
+    restart: always
+    command: tunnel run
+    read_only: true
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on:
+      umami:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - frontend
+
+  mysql:
+    image: mysql:8.4.7
+    restart: always
+    user: "999:999"
+    command:
+      # MySQL likes to use loads of RAM (~400MB) as standard...
+      - --innodb-buffer-pool-size=128M
+      - --innodb-log-buffer-size=8M
+      - --performance-schema=OFF
+      - --max-connections=50
+      - --key-buffer-size=8M
+      - --thread-cache-size=4
+      - --tmp-table-size=16M
+      - --max-heap-table-size=16M
+      - --table-open-cache=400
+      - --table-definition-cache=400
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ghost
+      MYSQL_USER: ghost
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - /mnt/data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - ghost-db
+
+  umami:
+    image: ghcr.io/umami-software/umami:3.0.2
+    restart: always
+    user: "1000:1000"
+    expose:
+      - "3000"
+    environment:
+      DATABASE_URL: postgresql://umami:${POSTGRES_PASSWORD}@postgres:5432/umami
+      APP_SECRET: ${UMAMI_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    init: true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/heartbeat"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - frontend
+      - umami-db
+
+  postgres:
+    image: postgres:18.1-alpine
+    restart: always
+    user: "70:70"
+    command:
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=128MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+    environment:
+      POSTGRES_DB: umami
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - /mnt/data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U umami -d umami"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - umami-db
+
+  diun:
+    image: crazymax/diun:4.30.0
+    restart: always
+    user: "1000:1000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /mnt/data/diun:/data
+    environment:
+      TZ: Europe/London
+      DIUN_WATCH_SCHEDULE: 0 8 * * *  # Check daily at 8am
+      DIUN_PROVIDERS_DOCKER: true
+      DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT: true
+      DIUN_NOTIF_MAIL_HOST: email-smtp.${AWS_REGION}.amazonaws.com
+      DIUN_NOTIF_MAIL_PORT: 587
+      DIUN_NOTIF_MAIL_SSL: false
+      DIUN_NOTIF_MAIL_USERNAME: ${MAIL_USER}
+      DIUN_NOTIF_MAIL_PASSWORD: ${MAIL_PASS}
+      DIUN_NOTIF_MAIL_FROM: "noreply@${GHOST_DOMAIN}"
+      DIUN_NOTIF_MAIL_TO: ${NOTIF_MAIL_TO}
+    security_opt:
+      - no-new-privileges:true
+
+# Segregate containers - ghost doesn't need access to postgres etc
+networks:
+  frontend:
+  ghost-db:
+    internal: true
+  umami-db:
+    internal: true
